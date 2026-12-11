@@ -10,16 +10,18 @@ Prerequisites: Python 3.10+, Relate CLI v1.1.0, `relate-db` 1.1.0, Slither 0.11.
 ./scripts/build_store.sh                                   # schema -> Slither -> ingest -> data/audit.rl
 python3 -m auditgraph.query --db data/audit.rl all         # all 7 showcase queries
 python3 -m auditgraph.report --db data/audit.rl            # Markdown audit brief (examples/REPORT.md)
-python3 -m unittest discover -s tests -v                   # 23 tests, real Slither + real Relate
+python3 -m unittest discover -s tests -v                   # 24 tests, real Slither + real Relate
 ./scripts/serve.sh                                         # Bolt 7687, HTTP 7474, MCP 7475 (loopback)
 # then open viewer/index.html (cd viewer && python3 -m http.server 8000),
 # paste the token from data/audit.rl.auth-token, Load full graph, click a Function.
 ```
 
-Ingest your own project instead of the samples:
+Ingest your own project instead of the samples (directories are searched
+recursively; `node_modules/`, `lib/`, and build trees are skipped):
 
 ```bash
 python3 -m auditgraph.ingest --project path/to/your/contracts --db /tmp/my.rl
+# unified CLI also works: python3 -m auditgraph {ingest,query,report} ...
 ```
 
 ![AuditGraph viewer: the full 63-node attack-path graph served from data/audit.rl](docs/viewer-graph.png)
@@ -117,7 +119,7 @@ python3 -m auditgraph.query --db data/audit.rl all
 
 Report: `python3 -m auditgraph.report --db data/audit.rl` prints the Markdown brief shipped as `examples/REPORT.md` — store summary, Q5 table, full entry paths per sink kind (both harvest overloads shown distinctly), Q6 table, Q4 table. Generated from graph queries only.
 
-Tests: **23 tests, all passing** (`python3 -m unittest discover -s tests -v`, ~18 s, no PATH setup needed) — counts, cross-contract and library CALLS edges, overload identity, modifiers/entrypoint/external properties, guarded negative control, exact rows for Q1–Q7, report contents, idempotent re-ingest.
+Tests: **24 tests, all passing** (`python3 -m unittest discover -s tests -v`, ~18 s, no PATH setup needed) — counts, cross-contract and library CALLS edges, overload identity, modifiers/entrypoint/external properties, guarded negative control, exact rows for Q1–Q7, report contents, idempotent re-ingest.
 
 Server: `scripts/serve.sh` — HTTP Query API v2 returns **200** with Basic auth (`relate:<token>`), **401** without (verified for the viewer's full-graph node/edge queries and Q5); MCP endpoint returns 200 with auth, 401 without.
 

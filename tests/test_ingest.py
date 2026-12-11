@@ -226,5 +226,27 @@ class IngestTest(unittest.TestCase):
             before_rels)
 
 
+class NestedProjectTest(unittest.TestCase):
+    """Real repos nest contracts; ingest must recurse, skipping deps."""
+
+    def test_recursive_discovery_skips_dependency_trees(self):
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "contracts" / "core").mkdir(parents=True)
+            (root / "node_modules" / "dep").mkdir(parents=True)
+            shutil.copy(SAMPLES / "Vault.sol",
+                        root / "contracts" / "core" / "Vault.sol")
+            shutil.copy(SAMPLES / "VaultSafe.sol",
+                        root / "node_modules" / "dep" / "VaultSafe.sol")
+            db = root / "nested.rl"
+            ingest.ingest(root, db)
+            contracts = _scalar(
+                db, "MATCH (c:Contract) RETURN count(c) AS c")
+            self.assertEqual(contracts, 1)  # Vault only, dep skipped
+
+
 if __name__ == "__main__":
     unittest.main()

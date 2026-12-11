@@ -356,12 +356,20 @@ def build_statements(project: Path) -> list:
     """Run Slither over every .sol file in ``project`` and build Cypher.
 
     Returns a list of (cypher, params) tuples in deterministic order.
-    ``project`` may be a single .sol file or a directory.
+    ``project`` may be a single .sol file or a directory; directories are
+    searched recursively (real repos nest contracts under contracts/src),
+    skipping dependency/build trees that are not the project's own code.
     """
     if project.is_file():
         sol_files = [project]
     else:
-        sol_files = sorted(project.glob("*.sol"))
+        skip = {"node_modules", "lib", ".git", "out", "cache", "artifacts"}
+        sol_files = sorted(
+            p for p in project.rglob("*.sol")
+            if not skip.intersection(p.relative_to(project).parts)
+            and not any(part.startswith(".")
+                        for part in p.relative_to(project).parts)
+        )
     if not sol_files:
         raise IngestError(f"No .sol files found in {project}")
 

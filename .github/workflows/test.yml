@@ -1,0 +1,18 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Slither, solc, relate-db
+        run: |
+          pip install slither-analyzer solc-select relate-db
+          solc-select install 0.8.24
+          solc-select use 0.8.24
+          echo "$HOME/.solc-select/artifacts/solc-0.8.24" >> "$GITHUB_PATH"
+      - name: Run tests (real Slither + real Relate engine)
+        run: python -m unittest discover -s tests -v
