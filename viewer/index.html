@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AuditGraph — viewer</title>
 <style>
-  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2em auto; padding: 0 1em; color: #222; }
+  body { font-family: system-ui, sans-serif; max-width: 980px; margin: 2em auto; padding: 0 1em; color: #222; }
   h1 { font-size: 1.4em; } h2 { font-size: 1.1em; margin-top: 1.5em; }
   label { display: block; margin: .5em 0; font-size: .9em; }
   input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: .4em; }
@@ -26,6 +26,15 @@
   .nlabel { font: 13px system-ui, sans-serif; }
   code { background: #f0f0f0; padding: 0 .25em; }
   .hint { font-size: .85em; color: #555; }
+  #canvas-wrap { position: relative; margin-top: 1em; }
+  #graph-canvas { border: 1px solid #ccc; width: 100%; background: #fdfdfd; cursor: pointer; }
+  #tooltip { position: absolute; pointer-events: none; background: #222; color: #fff;
+    font-size: .8em; padding: .35em .6em; border-radius: 4px; display: none;
+    max-width: 340px; word-break: break-all; }
+  .legend { font-size: .85em; margin-top: .4em; }
+  .legend span { margin-right: 1em; white-space: nowrap; }
+  .swatch { display: inline-block; width: .8em; height: .8em; border-radius: 50%;
+    vertical-align: -0.1em; margin-right: .3em; border: 1px solid #888; }
 </style>
 </head>
 <body>
@@ -46,7 +55,19 @@ localhost — it is never stored in the file.</p>
   </label>
 </div>
 
-<h2>2. Run a showcase query</h2>
+<h2>2. Full graph</h2>
+<p>
+  <button id="load-graph">Load full graph</button>
+  <span class="hint">Click a Function node to highlight its paths to
+  sinks; click empty space to reset. Hover nodes/edges for details.</span>
+</p>
+<div id="canvas-wrap">
+  <canvas id="graph-canvas" width="940" height="560"></canvas>
+  <div id="tooltip"></div>
+</div>
+<div class="legend" id="legend"></div>
+
+<h2>3. Run a showcase query</h2>
 <div class="row">
   <label>Function name (Q1, Q3)
     <input type="text" id="fn" value="withdraw">
@@ -63,6 +84,9 @@ localhost — it is never stored in the file.</p>
   <button class="q" data-q="paths-to-sink">Q2 · Paths to sink</button>
   <button class="q" data-q="reach-privileged">Q3 · Who can reach</button>
   <button class="q" data-q="findings-by-severity">Q4 · Findings by severity</button>
+  <button class="q" data-q="attack-surface">Q5 · Attack surface</button>
+  <button class="q" data-q="unprotected-writers">Q6 · Unprotected writers</button>
+  <button class="q" data-q="contract-risk">Q7 · Contract risk</button>
 </p>
 
 <div id="status"></div>
@@ -72,25 +96,52 @@ localhost — it is never stored in the file.</p>
 <script>
 const QUERIES = {
   "blast-radius": {
-    cypher: "MATCH (f:Function {name: $fn})-[:CALLS|READS|WRITES*1..4]-(x) RETURN DISTINCT x.contract AS contract, x.name AS name, labels(x) AS labels",
+    cypher: "MATCH (f:Function {name: $fn})-[:CALLS|READS|WRITES*1..4]-(x) RETURN DISTINCT x.contract AS contract, x.name AS name, labels(x) AS labels ORDER BY contract, name",
     params: () => ({ fn: document.getElementById("fn").value }),
     draw: (rows) => chips(rows.map(r => r.name + " (" + r.contract + ")"))
   },
   "paths-to-sink": {
-    cypher: "MATCH p=(entry:Function)-[:CALLS*1..5]->(f:Function)-[:HAS_SINK]->(s:Sink {kind: $kind}) RETURN DISTINCT entry.contract AS contract, entry.name AS entry, f.name AS fn, s.kind AS kind",
+    cypher: "MATCH p=(entry:Function)-[:CALLS*1..5]->(f:Function)-[:HAS_SINK]->(s:Sink {kind: $kind}) RETURN DISTINCT entry.contract AS contract, entry.name AS entry, f.contract AS fn_contract, f.name AS fn, s.kind AS kind ORDER BY contract, entry, fn_contract, fn",
     params: () => ({ kind: document.getElementById("kind").value }),
-    draw: (rows) => chains(rows.map(r => [r.entry, r.fn, r.kind]), "sink")
+    draw: (rows) => chains(rows.map(r => [r.contract + "." + r.entry, r.fn_contract + "." + r.fn, r.kind]), "sink")
   },
   "reach-privileged": {
-    cypher: "MATCH p=(f:Function)-[:CALLS*1..6]->(priv:Function {name: $priv}) RETURN DISTINCT f.contract AS contract, f.name AS caller, priv.name AS priv",
+    cypher: "MATCH p=(f:Function)-[:CALLS*1..6]->(priv:Function {name: $priv}) RETURN DISTINCT f.contract AS contract, f.name AS caller, priv.contract AS priv_contract, priv.name AS priv ORDER BY contract, caller, priv_contract",
     params: () => ({ priv: document.getElementById("priv").value }),
-    draw: (rows) => chains(rows.map(r => [r.caller, r.priv]), "")
+    draw: (rows) => chains(rows.map(r => [r.contract + "." + r.caller, r.priv_contract + "." + r.priv]), "")
   },
   "findings-by-severity": {
-    cypher: "MATCH (fd:Finding)-[:HAS_CWE]->(c:CWE) RETURN fd.severity AS severity, c.id AS cwe, count(*) AS findings",
+    cypher: "MATCH (fd:Finding)-[:HAS_CWE]->(c:CWE) RETURN fd.severity AS severity, c.id AS cwe, count(*) AS findings ORDER BY severity, cwe",
+    params: () => ({}),
+    draw: () => ""
+  },
+  "attack-surface": {
+    cypher: "MATCH (e:Function {entrypoint: true}) OPTIONAL MATCH (e)-[:CALLS*0..6]->(f:Function)-[:HAS_SINK]->(s:Sink) RETURN e.contract AS contract, e.name AS entry, e.signature AS signature, count(DISTINCT s.kind) AS sink_kinds_reachable, collect(DISTINCT s.kind) AS sink_kinds ORDER BY sink_kinds_reachable DESC, contract, signature",
+    params: () => ({}),
+    draw: () => ""
+  },
+  "unprotected-writers": {
+    cypher: "MATCH (f:Function {entrypoint: true})-[:WRITES]->(v:StateVar) WHERE size(f.modifiers) = 0 RETURN DISTINCT f.contract AS contract, f.name AS function, f.signature AS signature, v.name AS var ORDER BY contract, signature, var",
+    params: () => ({}),
+    draw: () => ""
+  },
+  "contract-risk": {
+    cypher: "MATCH (c:Contract) OPTIONAL MATCH (c)-[:DEFINES]->(f:Function) OPTIONAL MATCH (f)-[:HAS_SINK]->(s:Sink) OPTIONAL MATCH (fd:Finding)-[:AFFECTS]->(f) RETURN c.name AS contract, count(DISTINCT f) AS functions, count(DISTINCT s.kind) AS sink_kinds, collect(DISTINCT s.kind) AS sinks, count(DISTINCT fd) AS findings, count(DISTINCT CASE WHEN fd.severity = 'High' THEN fd END) AS high, count(DISTINCT CASE WHEN fd.severity = 'Medium' THEN fd END) AS medium, count(DISTINCT CASE WHEN fd.severity = 'Low' THEN fd END) AS low ORDER BY contract",
     params: () => ({}),
     draw: () => ""
   }
+};
+
+const GRAPH_NODES = "MATCH (n) RETURN id(n) AS id, labels(n) AS labels, properties(n) AS props";
+const GRAPH_EDGES = "MATCH (a)-[r]->(b) RETURN id(a) AS src, id(b) AS dst, type(r) AS type";
+
+const LABEL_COLORS = {
+  Contract: "#f9ab00",
+  Function: "#3367d6",
+  StateVar: "#188038",
+  Sink: "#a50e0e",
+  Finding: "#9334e6",
+  CWE: "#e8710a"
 };
 
 function tokenPassword() {
@@ -102,6 +153,243 @@ function esc(s) {
   return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 }
 
+async function api(cypher, parameters) {
+  const url = document.getElementById("url").value.replace(/\/$/, "");
+  const res = await fetch(url + "/db/neo4j/query/v2", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": "Basic " + btoa("relate:" + tokenPassword())
+    },
+    body: JSON.stringify({ statement: cypher, parameters: parameters || {} })
+  });
+  if (!res.ok) throw new Error("HTTP " + res.status + " — is relate serve running, and is the token right?");
+  const body = await res.json();
+  const fields = body.data.fields, values = body.data.values;
+  return { fields, values,
+    rows: values.map(r => Object.fromEntries(fields.map((f, i) => [f, r[i]]))) };
+}
+
+// ---------- full-graph canvas ----------
+let graph = null;        // {nodes: [...], edges: [...], byId: Map}
+let highlight = null;    // {nodes: Set, edges: Set} or null
+
+function nodeLabel(n) {
+  const p = n.props;
+  if (p.name) return p.name;
+  if (p.kind) return p.kind;
+  if (p.id) return p.id.length > 28 ? p.id.slice(0, 28) + "…" : p.id;
+  return String(n.id);
+}
+
+function layout(nodes, edges, W, H) {
+  // Deterministic start: circle by index. Then simple force iterations
+  // (repulsion + springs + centering) in vanilla JS — no library.
+  const n = nodes.length;
+  nodes.forEach((node, i) => {
+    const a = (2 * Math.PI * i) / Math.max(n, 1);
+    node.x = W / 2 + Math.cos(a) * W * 0.36;
+    node.y = H / 2 + Math.sin(a) * H * 0.36;
+    node.vx = 0; node.vy = 0;
+  });
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  for (let iter = 0; iter < 900; iter++) {
+    for (const a of nodes) {
+      for (const b of nodes) {
+        if (a === b) continue;
+        let dx = a.x - b.x, dy = a.y - b.y;
+        let d2 = dx * dx + dy * dy + 0.01;
+        const f = 1500 / d2;
+        a.vx += dx * f * 0.01; a.vy += dy * f * 0.01;
+      }
+      a.vx += (W / 2 - a.x) * 0.006;
+      a.vy += (H / 2 - a.y) * 0.006;
+    }
+    for (const e of edges) {
+      const a = byId.get(e.src), b = byId.get(e.dst);
+      if (!a || !b) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d = Math.sqrt(dx * dx + dy * dy) + 0.01;
+      const f = (d - 100) * 0.008;
+      a.vx += dx / d * f * d * 0.01; a.vy += dy / d * f * d * 0.01;
+      b.vx -= dx / d * f * d * 0.01; b.vy -= dy / d * f * d * 0.01;
+    }
+    for (const node of nodes) {
+      node.x += Math.max(-5, Math.min(5, node.vx));
+      node.y += Math.max(-5, Math.min(5, node.vy));
+      node.vx *= 0.72; node.vy *= 0.72;
+      node.x = Math.max(46, Math.min(W - 46, node.x));
+      node.y = Math.max(30, Math.min(H - 24, node.y));
+    }
+  }
+}
+
+function drawGraph() {
+  const canvas = document.getElementById("graph-canvas");
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!graph) return;
+  const byId = graph.byId;
+  for (const e of graph.edges) {
+    const a = byId.get(e.src), b = byId.get(e.dst);
+    if (!a || !b) continue;
+    const hot = highlight && highlight.edges.has(e);
+    ctx.strokeStyle = hot ? "#a50e0e" : (highlight ? "#ddd" : "#bbb");
+    ctx.lineWidth = hot ? 2.4 : 1;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    // arrowhead
+    const ang = Math.atan2(b.y - a.y, b.x - a.x);
+    const hx = b.x - Math.cos(ang) * 10, hy = b.y - Math.sin(ang) * 10;
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.beginPath();
+    ctx.moveTo(hx, hy);
+    ctx.lineTo(hx - Math.cos(ang - 0.42) * 7, hy - Math.sin(ang - 0.42) * 7);
+    ctx.lineTo(hx - Math.cos(ang + 0.42) * 7, hy - Math.sin(ang + 0.42) * 7);
+    ctx.fill();
+  }
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  for (const node of graph.nodes) {
+    const label = node.labels[0] || "?";
+    const dim = highlight && !highlight.nodes.has(node.id);
+    ctx.globalAlpha = dim ? 0.25 : 1;
+    ctx.fillStyle = LABEL_COLORS[label] || "#666";
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, label === "Contract" || label === "Sink" ? 9 : 7, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.4; ctx.stroke();
+    // Label the structural nodes; Finding/StateVar labels would bury the
+    // graph in text (hover still shows their details).
+    if (label !== "Finding" && label !== "StateVar") {
+      ctx.fillStyle = "#222";
+      ctx.fillText(nodeLabel(node), node.x, node.y - 12);
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+
+function highlightPathsToSinks(startId) {
+  // BFS over CALLS from the clicked function, then HAS_SINK edges out of
+  // everything reached (including the start itself).
+  const nodes = new Set([startId]);
+  const edges = new Set();
+  const queue = [startId];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const e of graph.edges) {
+      if (e.src === cur && e.type === "CALLS" && !nodes.has(e.dst)) {
+        nodes.add(e.dst); edges.add(e); queue.push(e.dst);
+      } else if (e.src === cur && e.type === "CALLS") {
+        edges.add(e);
+      }
+    }
+  }
+  for (const e of graph.edges) {
+    if (e.type === "HAS_SINK" && nodes.has(e.src)) {
+      nodes.add(e.dst); edges.add(e);
+    }
+  }
+  highlight = { nodes, edges };
+}
+
+async function loadGraph() {
+  const status = document.getElementById("status");
+  status.className = ""; status.textContent = "Loading full graph …";
+  try {
+    const nodesRes = await api(GRAPH_NODES, {});
+    const edgesRes = await api(GRAPH_EDGES, {});
+    const nodes = nodesRes.rows.map(r => ({ id: r.id, labels: r.labels, props: r.props }));
+    const edges = edgesRes.rows.map(r => ({ src: r.src, dst: r.dst, type: r.type }));
+    const canvas = document.getElementById("graph-canvas");
+    layout(nodes, edges, canvas.width, canvas.height);
+    graph = { nodes, edges, byId: new Map(nodes.map(n => [n.id, n])) };
+    highlight = null;
+    document.getElementById("legend").innerHTML =
+      Object.entries(LABEL_COLORS).map(([label, color]) =>
+        `<span><span class="swatch" style="background:${color}"></span>${esc(label)}</span>`).join("");
+    drawGraph();
+    status.textContent = nodes.length + " node(s), " + edges.length + " edge(s).";
+  } catch (e) {
+    status.className = "error";
+    status.textContent = "Failed: " + e.message;
+  }
+}
+
+function canvasPos(evt) {
+  const canvas = document.getElementById("graph-canvas");
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (evt.clientX - rect.left) * canvas.width / rect.width,
+    y: (evt.clientY - rect.top) * canvas.height / rect.height,
+    px: evt.clientX - rect.left, py: evt.clientY - rect.top
+  };
+}
+
+function nearestNode(pos) {
+  if (!graph) return null;
+  let best = null, bestD = 16;
+  for (const node of graph.nodes) {
+    const d = Math.hypot(node.x - pos.x, node.y - pos.y);
+    if (d < bestD) { bestD = d; best = node; }
+  }
+  return best;
+}
+
+function nearestEdge(pos) {
+  if (!graph) return null;
+  let best = null, bestD = 5;
+  for (const e of graph.edges) {
+    const a = graph.byId.get(e.src), b = graph.byId.get(e.dst);
+    if (!a || !b) continue;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len2 = dx * dx + dy * dy || 1;
+    let t = ((pos.x - a.x) * dx + (pos.y - a.y) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(pos.x - (a.x + t * dx), pos.y - (a.y + t * dy));
+    if (d < bestD) { bestD = d; best = e; }
+  }
+  return best;
+}
+
+document.getElementById("load-graph").addEventListener("click", loadGraph);
+
+document.getElementById("graph-canvas").addEventListener("click", (evt) => {
+  if (!graph) return;
+  const node = nearestNode(canvasPos(evt));
+  if (node && node.labels.includes("Function")) {
+    highlightPathsToSinks(node.id);
+  } else {
+    highlight = null;
+  }
+  drawGraph();
+});
+
+document.getElementById("graph-canvas").addEventListener("mousemove", (evt) => {
+  const tip = document.getElementById("tooltip");
+  if (!graph) { tip.style.display = "none"; return; }
+  const pos = canvasPos(evt);
+  const node = nearestNode(pos);
+  let text = "";
+  if (node) {
+    text = node.labels.join(":") + " " + JSON.stringify(node.props);
+  } else {
+    const e = nearestEdge(pos);
+    if (e) {
+      const a = graph.byId.get(e.src), b = graph.byId.get(e.dst);
+      text = nodeLabel(a) + " -[" + e.type + "]-> " + nodeLabel(b);
+    }
+  }
+  if (text) {
+    tip.textContent = text;
+    tip.style.display = "block";
+    tip.style.left = (pos.px + 14) + "px";
+    tip.style.top = (pos.py + 10) + "px";
+  } else {
+    tip.style.display = "none";
+  }
+});
+
+// ---------- showcase queries ----------
 function chips(items) {
   if (!items.length) return "";
   return "<p>" + items.map(i => "<code>" + esc(i) + "</code>").join(" ") + "</p>";
@@ -112,7 +400,7 @@ function chains(paths, lastClass) {
   const W = 880, BH = 34, GAP = 16;
   let y = 10, out = "";
   for (const path of paths) {
-    const n = path.length, bw = Math.min(220, (W - (n - 1) * 40) / n);
+    const n = path.length, bw = Math.min(260, (W - (n - 1) * 40) / n);
     let x = 10;
     path.forEach((label, i) => {
       const cls = (i === n - 1 && lastClass) ? lastClass : "node";
@@ -144,21 +432,10 @@ async function run(name) {
   const q = QUERIES[name];
   document.querySelectorAll("button.q").forEach(b => b.classList.toggle("active", b.dataset.q === name));
   status.className = ""; status.textContent = "Running " + name + " …";
-  const url = document.getElementById("url").value.replace(/\/$/, "");
   try {
-    const res = await fetch(url + "/db/neo4j/query/v2", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": "Basic " + btoa("relate:" + tokenPassword())
-      },
-      body: JSON.stringify({ statement: q.cypher, parameters: q.params() })
-    });
-    if (!res.ok) throw new Error("HTTP " + res.status + " — is relate serve running, and is the token right?");
-    const body = await res.json();
-    const fields = body.data.fields, values = body.data.values;
+    const { fields, values, rows } = await api(q.cypher, q.params());
     status.textContent = values.length + " row(s).";
-    document.getElementById("graph").innerHTML = q.draw(values.map(r => Object.fromEntries(fields.map((f, i) => [f, r[i]]))));
+    document.getElementById("graph").innerHTML = q.draw(rows);
     document.getElementById("table").innerHTML = renderTable(fields, values);
   } catch (e) {
     status.className = "error";

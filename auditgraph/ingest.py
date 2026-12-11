@@ -6,7 +6,8 @@ Sources of truth — Slither only, no regex, no hand parsing of source:
      still writes a valid JSON with ``success: true``. The exit code is
      therefore ignored; only the JSON ``success`` field is trusted.
   2. The Slither Python API (same engine, same run) — contracts, functions,
-     state variables, internal calls, low-level calls, reads/writes.
+     state variables, internal calls, high-level (cross-contract) calls,
+     library calls, low-level calls, reads/writes.
      The CLI ``--json`` output contains detectors ONLY, so the structure
      has to come from the API; both halves are Slither output.
 
@@ -15,6 +16,19 @@ Graph model (see auditgraph/schema.cypher):
   Function -[:READS|:WRITES]-> StateVar
   Function -[:HAS_SINK]-> Sink
   Finding -[:AFFECTS]-> Function, Finding -[:HAS_CWE]-> CWE
+
+Function identity is (contract, signature) — ``signature`` is
+``name(type1,type2)`` from Slither's ``fn.signature`` tuple — so overloads
+are distinct nodes. Each Function also stores ``name``, ``modifiers``
+(list), ``entrypoint`` (visibility public/external) and ``external``.
+CALLS edges MERGE their target node (``ON CREATE SET external=true``), so
+file processing order does not matter; when the defining file is ingested,
+its node statement SETs ``external=false`` plus the full properties. A
+target that is never defined in the ingested project (e.g. an interface
+method) stays ``external=true`` with only name/contract/signature.
+Finding AFFECTS edges match by (contract, name) because Slither detector
+JSON names functions without parameter types — with overloads, a finding
+may link to every overload of that name (documented in README limits).
 
 Sink rules (all provable from Slither output):
   call.value      low-level ``call`` with value AND a reentrancy-eth or
@@ -131,18 +145,31 @@ def _slither_json_for_file(sol_file: Path, tmpdir: Path) -> dict:
     return data
 
 
+def _signature_str(fn) -> str:
+    """``name(type1,type2)`` from Slither's ``fn.signature`` tuple.
+
+    The tuple is (name, [param types], [return types]); return types are
+    not part of the identity (Solidity overloads differ by params only).
+    """
+    name, params, _returns = fn.signature
+    return f"{name}({','.join(params)})"
+
+
 def _structure_for_file(sol_file: Path) -> dict:
     """Walk one file with the Slither Python API.
 
     Returns a dict: contract name -> {
-        "file": str, "functions": {name: {...}}, "state_vars": {name: type},
+        "file": str, "functions": {signature: {...}},
+        "state_vars": {name: type},
     }
-    Function info: visibility, payable, modifiers, internal_calls
-    (as (contract, name) pairs), low_level_calls (function_name, has_value),
-    has_selfdestruct, reads, writes.
+    Function info: name, signature, visibility, payable, modifiers,
+    entrypoint, calls (as (contract, signature, name) triples — internal,
+    high-level cross-contract and library calls merged), low_level_calls
+    (function_name, has_value), has_selfdestruct, reads, writes.
     """
     try:
         from slither import Slither
+        from slither.core.declarations.modifier import Modifier
         from slither.slithir.operations import (
             InternalCall,
             LowLevelCall,
@@ -162,31 +189,52 @@ def _structure_for_file(sol_file: Path) -> dict:
         if Path(fname).name != sol_file.name:
             continue
         funcs: dict = {}
-        for fn in sorted(contract.functions, key=lambda f: f.name):
+        for fn in sorted(contract.functions, key=_signature_str):
             if getattr(fn, "is_constructor", False):
                 continue
-            internal = []
+            calls = set()
             low_level = []
             has_selfdestruct = False
             for ir in fn.internal_calls:
                 if isinstance(ir, InternalCall) and ir.function is not None:
                     target = ir.function
-                    internal.append((target.contract.name, target.name))
+                    # Modifier invocations are InternalCalls to a Modifier
+                    # object — they are not function-to-function calls.
+                    if isinstance(target, Modifier):
+                        continue
+                    calls.add((target.contract.name,
+                               _signature_str(target), target.name))
                 elif isinstance(ir, SolidityCall):
                     callee = getattr(ir.function, "name", "") or ""
                     # Name carries the signature, e.g. "selfdestruct(address)".
                     if callee.split("(")[0] in ("selfdestruct", "suicide"):
                         has_selfdestruct = True
+            # Cross-contract + library calls. Verified live on Slither
+            # 0.11.6: high_level_calls is a list of (Contract, IR) tuples
+            # (the IR may itself be a LibraryCall), while library_calls is
+            # a list of LibraryCall objects directly. A library call shows
+            # up in BOTH lists, so normalize to the IR and dedupe via set.
+            for entry in list(fn.high_level_calls) + list(fn.library_calls):
+                ir = entry[1] if isinstance(entry, tuple) else entry
+                target = getattr(ir, "function", None)
+                if target is None or isinstance(target, Modifier):
+                    continue
+                calls.add((target.contract.name,
+                           _signature_str(target), target.name))
             for ll in fn.low_level_calls:
                 if isinstance(ll, LowLevelCall):
                     low_level.append(
                         (ll.function_name, ll.call_value is not None)
                     )
-            funcs[fn.name] = {
+            signature = _signature_str(fn)
+            funcs[signature] = {
+                "name": fn.name,
+                "signature": signature,
                 "visibility": str(fn.visibility),
                 "payable": bool(fn.payable),
                 "modifiers": sorted(m.name for m in fn.modifiers),
-                "internal_calls": sorted(set(internal)),
+                "entrypoint": str(fn.visibility) in ("public", "external"),
+                "calls": sorted(calls),
                 "low_level_calls": sorted(set(low_level)),
                 "has_selfdestruct": has_selfdestruct,
                 "reads": sorted(v.name for v in fn.state_variables_read),
@@ -215,9 +263,12 @@ def _resolve_finding_function(det: dict, structure: dict) -> tuple | None:
     """
     file_to_contracts: dict[str, set] = {}
     fn_to_contracts: dict[str, set] = {}
+    names_by_contract: dict[str, set] = {}
     for cname, cinfo in structure.items():
         file_to_contracts.setdefault(cinfo["file"], set()).add(cname)
-        for fname in cinfo["functions"]:
+        names = {finfo["name"] for finfo in cinfo["functions"].values()}
+        names_by_contract[cname] = names
+        for fname in names:
             fn_to_contracts.setdefault(fname, set()).add(cname)
 
     for el in det.get("elements", []):
@@ -234,7 +285,7 @@ def _resolve_finding_function(det: dict, structure: dict) -> tuple | None:
                 for cname in sorted(
                     file_to_contracts.get(Path(fname_rel).name, set())
                 ):
-                    if fname in structure[cname]["functions"]:
+                    if fname in names_by_contract[cname]:
                         return (cname, fname)
             if fname and fn_to_contracts.get(fname):
                 return (sorted(fn_to_contracts[fname])[0], fname)
@@ -360,19 +411,27 @@ def build_statements(project: Path) -> list:
                         {"name": vname, "contract": cname,
                          "type": cinfo["state_vars"][vname]},
                     ))
-                for fname in sorted(cinfo["functions"]):
-                    finfo = cinfo["functions"][fname]
+                for signature in sorted(cinfo["functions"]):
+                    finfo = cinfo["functions"][signature]
                     statements.append((
-                        "MERGE (f:Function {name: $name, contract: $contract}) "
-                        "SET f.visibility = $visibility, "
-                        "f.payable = $payable",
-                        {"name": fname, "contract": cname,
+                        "MERGE (f:Function {contract: $contract, "
+                        "signature: $signature}) "
+                        "SET f.name = $name, "
+                        "f.visibility = $visibility, "
+                        "f.payable = $payable, "
+                        "f.modifiers = $modifiers, "
+                        "f.entrypoint = $entrypoint, "
+                        "f.external = false",
+                        {"name": finfo["name"], "contract": cname,
+                         "signature": signature,
                          "visibility": finfo["visibility"],
-                         "payable": finfo["payable"]},
+                         "payable": finfo["payable"],
+                         "modifiers": finfo["modifiers"],
+                         "entrypoint": finfo["entrypoint"]},
                     ))
                     for sink in sorted(_sinks_for_function(
-                        cname, fname, finfo,
-                        checks_by_fn.get((cname, fname), set()),
+                        cname, finfo["name"], finfo,
+                        checks_by_fn.get((cname, finfo["name"]), set()),
                     )):
                         statements.append((
                             "MERGE (s:Sink {kind: $kind})",
@@ -397,55 +456,66 @@ def build_statements(project: Path) -> list:
             # --- relationships ---
             for cname in sorted(structure):
                 cinfo = structure[cname]
-                for fname in sorted(cinfo["functions"]):
-                    finfo = cinfo["functions"][fname]
+                for signature in sorted(cinfo["functions"]):
+                    finfo = cinfo["functions"][signature]
                     statements.append((
                         "MATCH (c:Contract {name: $contract}), "
-                        "(f:Function {name: $name, contract: $contract}) "
+                        "(f:Function {contract: $contract, "
+                        "signature: $signature}) "
                         "MERGE (c)-[:DEFINES]->(f)",
-                        {"contract": cname, "name": fname},
+                        {"contract": cname, "signature": signature},
                     ))
-                    for target_contract, target_fn in finfo["internal_calls"]:
-                        if target_fn not in structure.get(
-                            target_contract, {}
-                        ).get("functions", {}):
-                            continue
+                    for target_contract, target_sig, target_name in \
+                            finfo["calls"]:
+                        # MERGE the target so processing order does not
+                        # matter: a cross-contract target defined in a
+                        # later file starts as external=true and is
+                        # completed (external=false) by its own node
+                        # statement when that file is ingested.
                         statements.append((
-                            "MATCH (a:Function {name: $a, contract: $ac}), "
-                            "(b:Function {name: $b, contract: $bc}) "
+                            "MATCH (a:Function {contract: $ac, "
+                            "signature: $asig}) "
+                            "MERGE (b:Function {contract: $bc, "
+                            "signature: $bsig}) "
+                            "ON CREATE SET b.name = $bname, "
+                            "b.external = true "
                             "MERGE (a)-[:CALLS]->(b)",
-                            {"a": fname, "ac": cname,
-                             "b": target_fn, "bc": target_contract},
+                            {"ac": cname, "asig": signature,
+                             "bc": target_contract, "bsig": target_sig,
+                             "bname": target_name},
                         ))
                     for vname in finfo["reads"]:
                         if vname not in cinfo["state_vars"]:
                             continue
                         statements.append((
-                            "MATCH (f:Function {name: $name, contract: $contract}), "
+                            "MATCH (f:Function {contract: $contract, "
+                            "signature: $signature}), "
                             "(v:StateVar {name: $vname, contract: $contract}) "
                             "MERGE (f)-[:READS]->(v)",
-                            {"name": fname, "contract": cname,
+                            {"signature": signature, "contract": cname,
                              "vname": vname},
                         ))
                     for vname in finfo["writes"]:
                         if vname not in cinfo["state_vars"]:
                             continue
                         statements.append((
-                            "MATCH (f:Function {name: $name, contract: $contract}), "
+                            "MATCH (f:Function {contract: $contract, "
+                            "signature: $signature}), "
                             "(v:StateVar {name: $vname, contract: $contract}) "
                             "MERGE (f)-[:WRITES]->(v)",
-                            {"name": fname, "contract": cname,
+                            {"signature": signature, "contract": cname,
                              "vname": vname},
                         ))
                     for sink in sorted(_sinks_for_function(
-                        cname, fname, finfo,
-                        checks_by_fn.get((cname, fname), set()),
+                        cname, finfo["name"], finfo,
+                        checks_by_fn.get((cname, finfo["name"]), set()),
                     )):
                         statements.append((
-                            "MATCH (f:Function {name: $name, contract: $contract}), "
+                            "MATCH (f:Function {contract: $contract, "
+                            "signature: $signature}), "
                             "(s:Sink {kind: $kind}) "
                             "MERGE (f)-[:HAS_SINK]->(s)",
-                            {"name": fname, "contract": cname,
+                            {"signature": signature, "contract": cname,
                              "kind": sink},
                         ))
             for fid, _sev, _title, check, resolved in finding_rows:

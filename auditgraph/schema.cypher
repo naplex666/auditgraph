@@ -8,8 +8,14 @@
 //
 // Node labels and natural keys (MERGE keys used by ingest):
 //   (:Contract {name})                  - one node per contract; name is unique.
-//   (:Function {name, contract})        - scoped by contract: Vault.withdraw
-//                                         and VaultSafe.withdraw are different nodes.
+//   (:Function {contract, signature})  - identity is contract + signature
+//                                         ("name(type1,type2)"), so overloads
+//                                         are distinct nodes. Also stores
+//                                         name, visibility, payable,
+//                                         modifiers (list), entrypoint (bool:
+//                                         public/external), external (bool:
+//                                         true only for call targets never
+//                                         defined in the ingested project).
 //   (:StateVar {name, contract})        - scoped by contract, same reason.
 //   (:Sink {kind})                      - kinds: call.value, delegatecall,
 //                                         selfdestruct, tx.origin,
@@ -20,7 +26,8 @@
 //
 // Relationship types:
 //   (Contract)-[:DEFINES]->(Function)
-//   (Function)-[:CALLS]->(Function)
+//   (Function)-[:CALLS]->(Function)    - internal, high-level
+//                                         (cross-contract) and library calls.
 //   (Function)-[:READS]->(StateVar)   (Function)-[:WRITES]->(StateVar)
 //   (Function)-[:HAS_SINK]->(Sink)
 //   (Finding)-[:AFFECTS]->(Function)  (only when the finding names a function;
@@ -29,7 +36,7 @@
 //                                      get no CWE edge, never invented)
 
 CREATE CONSTRAINT c_contract_name IF NOT EXISTS FOR (c:Contract) REQUIRE c.name IS UNIQUE;
-CREATE CONSTRAINT c_fn_key IF NOT EXISTS FOR (f:Function) REQUIRE (f.contract, f.name) IS UNIQUE;
+CREATE CONSTRAINT c_fn_key IF NOT EXISTS FOR (f:Function) REQUIRE (f.contract, f.signature) IS UNIQUE;
 CREATE CONSTRAINT c_statevar_key IF NOT EXISTS FOR (v:StateVar) REQUIRE (v.contract, v.name) IS UNIQUE;
 CREATE CONSTRAINT c_sink_kind IF NOT EXISTS FOR (s:Sink) REQUIRE s.kind IS UNIQUE;
 CREATE CONSTRAINT c_finding_id IF NOT EXISTS FOR (fd:Finding) REQUIRE fd.id IS UNIQUE;

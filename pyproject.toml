@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auditgraph"
-version = "1.0.0"
+version = "1.1.0"
 description = "A Solidity repo as a portable, queryable attack-path graph on Relate (Neo4j embedded graph DB)."
 readme = "README.md"
 license = { text = "MIT" }
