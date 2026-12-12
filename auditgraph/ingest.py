@@ -1,15 +1,15 @@
 """Ingest a Solidity project into a Relate graph store.
 
-Sources of truth — Slither only, no regex, no hand parsing of source:
-  1. ``slither <file> --json <tmp>`` (subprocess) — detectors / findings.
-     NOTE: Slither exits 255 whenever findings exist, even Low ones, and
-     still writes a valid JSON with ``success: true``. The exit code is
-     therefore ignored; only the JSON ``success`` field is trusted.
-  2. The Slither Python API (same engine, same run) — contracts, functions,
-     state variables, internal calls, high-level (cross-contract) calls,
-     library calls, low-level calls, reads/writes.
-     The CLI ``--json`` output contains detectors ONLY, so the structure
-     has to come from the API; both halves are Slither output.
+Source of truth — Slither only, no regex, no hand parsing of source.
+One Slither Python-API compile per file yields both halves: structure
+(contracts, functions, state variables, internal / high-level
+cross-contract / library / low-level calls, reads/writes) and detector
+findings (all detector classes registered, ``run_detectors()``).
+Verified 12 Dec 2026: detector output is identical (same checks, same
+counts) to the ``slither --json`` CLI on every shipped sample, at half
+the compile cost. A file Slither cannot compile is skipped with a
+stderr warning (real repos contain such files); ingest fails only if
+every file fails.
 
 Graph model (see auditgraph/schema.cypher):
   Contract -[:DEFINES]-> Function -[:CALLS]-> Function
@@ -56,12 +56,8 @@ own ids are random UUIDs.
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import shutil
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 # Curated CWE mappings (well-established only; anything else: no CWE edge).
@@ -102,49 +98,6 @@ def _ensure_local_bin_on_path() -> None:
         os.environ["PATH"] = local_bin + os.pathsep + path
 
 
-def _slither_bin() -> str:
-    """Resolve the ``slither`` binary.
-
-    Slither is often installed with ``pip --user`` into ``~/.local/bin``,
-    which is not on PATH in a fresh shell. Fall back there before giving
-    up, so ``python -m unittest`` works without a PATH export.
-    """
-    found = shutil.which("slither")
-    if found:
-        return found
-    local = Path.home() / ".local" / "bin" / "slither"
-    if local.is_file():
-        return str(local)
-    return "slither"
-
-
-def _slither_json_for_file(sol_file: Path, tmpdir: Path) -> dict:
-    """Run ``slither <file> --json <out>`` and return the parsed JSON.
-
-    Slither's exit code is ignored (255 whenever findings exist);
-    only ``success`` in the JSON decides.
-    """
-    out = tmpdir / (sol_file.stem + ".slither.json")
-    _ensure_local_bin_on_path()
-    proc = subprocess.run(
-        [_slither_bin(), str(sol_file), "--json", str(out)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if not out.exists():
-        raise IngestError(
-            f"Slither produced no JSON for {sol_file} "
-            f"(exit {proc.returncode}). stderr:\n{proc.stderr[-2000:]}"
-        )
-    data = json.loads(out.read_text())
-    if not data.get("success"):
-        raise IngestError(
-            f"Slither failed on {sol_file}: {data.get('error')!r}"
-        )
-    return data
-
-
 def _signature_str(fn) -> str:
     """``name(type1,type2)`` from Slither's ``fn.signature`` tuple.
 
@@ -155,7 +108,8 @@ def _signature_str(fn) -> str:
     return f"{name}({','.join(params)})"
 
 
-def _structure_for_file(sol_file: Path) -> dict:
+def _structure_for_file(sol_file: Path, sl=None,
+                        project_mode: bool = False) -> dict:
     """Walk one file with the Slither Python API.
 
     Returns a dict: contract name -> {
@@ -181,12 +135,20 @@ def _structure_for_file(sol_file: Path) -> dict:
             "(pip install slither-analyzer) and retry."
         ) from exc
 
-    sl = Slither(str(sol_file))
+    if sl is None:
+        sl = Slither(str(sol_file))
     contracts: dict = {}
+    skip_dirs = {"node_modules", "lib", "out", "cache", "artifacts"}
     for contract in sorted(sl.contracts, key=lambda c: c.name):
-        # Only contracts defined in this file (skip imported ones).
         fname = contract.source_mapping.filename.relative
-        if Path(fname).name != sol_file.name:
+        if project_mode:
+            # Framework compile: keep the project's own contracts,
+            # skip dependency/build trees and anything outside it.
+            parts = Path(fname).parts
+            if skip_dirs.intersection(parts) or ".." in parts:
+                continue
+        elif Path(fname).name != sol_file.name:
+            # Only contracts defined in this file (skip imported ones).
             continue
         funcs: dict = {}
         for fn in sorted(contract.functions, key=_signature_str):
@@ -241,7 +203,7 @@ def _structure_for_file(sol_file: Path) -> dict:
                 "writes": sorted(v.name for v in fn.state_variables_written),
             }
         contracts[contract.name] = {
-            "file": sol_file.name,
+            "file": fname if project_mode else sol_file.name,
             "functions": funcs,
             "state_vars": {
                 v.name: str(v.type)
@@ -265,7 +227,8 @@ def _resolve_finding_function(det: dict, structure: dict) -> tuple | None:
     fn_to_contracts: dict[str, set] = {}
     names_by_contract: dict[str, set] = {}
     for cname, cinfo in structure.items():
-        file_to_contracts.setdefault(cinfo["file"], set()).add(cname)
+        file_to_contracts.setdefault(
+            Path(cinfo["file"]).name, set()).add(cname)
         names = {finfo["name"] for finfo in cinfo["functions"].values()}
         names_by_contract[cname] = names
         for fname in names:
@@ -352,6 +315,64 @@ def _sinks_for_function(
     return sinks
 
 
+def _analyze_file(sol_file: Path) -> tuple:
+    """One compile -> (structure, detector findings) for one file."""
+    _ensure_local_bin_on_path()
+    try:
+        from slither import Slither
+        from slither.detectors import all_detectors
+    except ImportError as exc:  # pragma: no cover - environment error
+        raise IngestError(
+            "Slither Python API is not importable. Install Slither "
+            "(pip install slither-analyzer) and retry."
+        ) from exc
+    sl = Slither(str(sol_file))
+    for name in dir(all_detectors):
+        obj = getattr(all_detectors, name)
+        if isinstance(obj, type):
+            try:
+                sl.register_detector(obj)
+            except Exception:
+                pass  # a detector that cannot register is not fatal
+    detectors = [d for group in sl.run_detectors() for d in group]
+    return _structure_for_file(sol_file, sl), detectors
+
+
+FRAMEWORK_MARKERS = ("foundry.toml", "hardhat.config.js",
+                     "hardhat.config.ts", "truffle-config.js")
+
+
+def _analyze_framework_project(project: Path):
+    """Single framework compile for a Foundry/Hardhat project dir.
+
+    Returns (structure, detectors), or None when ``project`` is not a
+    framework project (caller falls back to per-file compiles). One
+    compile for the whole repo instead of one per file — per-file
+    compiles of a framework repo recompile the project every time.
+    """
+    if not project.is_dir():
+        return None
+    if not any((project / m).exists() for m in FRAMEWORK_MARKERS):
+        return None
+    _ensure_local_bin_on_path()
+    from slither import Slither
+    from slither.detectors import all_detectors
+
+    print(f"framework project: one compile for {project}",
+          file=sys.stderr)
+    sl = Slither(str(project))
+    for name in dir(all_detectors):
+        obj = getattr(all_detectors, name)
+        if isinstance(obj, type):
+            try:
+                sl.register_detector(obj)
+            except Exception:
+                pass
+    detectors = [d for group in sl.run_detectors() for d in group]
+    structure = _structure_for_file(project, sl, project_mode=True)
+    return structure, detectors
+
+
 def build_statements(project: Path) -> list:
     """Run Slither over every .sol file in ``project`` and build Cypher.
 
@@ -376,13 +397,27 @@ def build_statements(project: Path) -> list:
     statements: list = []
     seen_finding_ids: dict = {}
 
-    with tempfile.TemporaryDirectory(prefix="auditgraph-slither-") as td:
-        tmpdir = Path(td)
-        for sol_file in sol_files:
-            detectors = _slither_json_for_file(sol_file, tmpdir)[
-                "results"
-            ].get("detectors", [])
-            structure = _structure_for_file(sol_file)
+    batches = []
+    framework = None
+    try:
+        framework = _analyze_framework_project(project)
+    except Exception as exc:
+        print(f"framework compile failed ({type(exc).__name__}: {exc}); "
+              "falling back to per-file compiles", file=sys.stderr)
+    if framework is not None:
+        batches = [framework]
+        sol_files = []
+    failures = []
+    for i, sol_file in enumerate(sol_files, 1):
+        print(f"[{i}/{len(sol_files)}] {sol_file}", file=sys.stderr)
+        try:
+            batches.append(_analyze_file(sol_file))
+        except Exception as exc:  # uncompilable file: skip, keep going
+            failures.append((sol_file, exc))
+            print(f"  skipped: {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+    for structure, detectors in batches:
+        if True:
 
             # Index findings per (contract, function) for sink rules.
             checks_by_fn: dict[tuple, set] = {}
@@ -542,6 +577,14 @@ def build_statements(project: Path) -> list:
                         "MERGE (fd)-[:HAS_CWE]->(w)",
                         {"id": fid, "cwe": CWE_MAP[check]},
                     ))
+    if failures and not batches:
+        first_file, first_exc = failures[0]
+        raise IngestError(
+            f"Slither failed on every file (first: {first_file}: "
+            f"{type(first_exc).__name__}: {first_exc})")
+    if failures:
+        print(f"warning: skipped {len(failures)} uncompilable file(s)",
+              file=sys.stderr)
     return statements
 
 

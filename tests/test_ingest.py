@@ -247,6 +247,21 @@ class NestedProjectTest(unittest.TestCase):
                 db, "MATCH (c:Contract) RETURN count(c) AS c")
             self.assertEqual(contracts, 1)  # Vault only, dep skipped
 
+    def test_uncompilable_file_is_skipped_not_fatal(self):
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shutil.copy(SAMPLES / "VaultSafe.sol", root / "VaultSafe.sol")
+            (root / "Broken.sol").write_text(
+                "pragma solidity ^0.8.0; contract Broken { nope }")
+            db = root / "mixed.rl"
+            ingest.ingest(root, db)  # must not raise
+            contracts = _scalar(
+                db, "MATCH (c:Contract) RETURN count(c) AS c")
+            self.assertEqual(contracts, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
