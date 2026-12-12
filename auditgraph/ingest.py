@@ -144,9 +144,18 @@ def _structure_for_file(sol_file: Path, sl=None,
         if project_mode:
             # Framework compile: keep the project's own contracts,
             # skip dependency/build trees and anything outside it.
-            parts = Path(fname).parts
-            if skip_dirs.intersection(parts) or ".." in parts:
+            # Use the absolute path: `relative` is relative to the
+            # caller's cwd, not to the project, so it may start with
+            # ".." for a perfectly in-project contract.
+            abs_name = contract.source_mapping.filename.absolute
+            try:
+                rel_parts = Path(abs_name).resolve().relative_to(
+                    sol_file.resolve()).parts
+            except ValueError:
                 continue
+            if skip_dirs.intersection(rel_parts):
+                continue
+            fname = "/".join(rel_parts)
         elif Path(fname).name != sol_file.name:
             # Only contracts defined in this file (skip imported ones).
             continue

@@ -147,6 +147,19 @@ Server: `scripts/serve.sh` — HTTP Query API v2 returns **200** with Basic auth
 - `auditgraph/report.py` — Markdown audit brief from graph queries only.
 - `tests/` — `test_ingest.py` (counts, cross-contract/library edges, overloads, props, guarded control, idempotent re-ingest) and `test_queries.py` (exact rows for Q1–Q7, report contents).
 
+### Real-repo validation (12 Dec 2026)
+
+Beyond the samples, ingest was run against a real Foundry periphery
+repo (37 contracts of production Solidity, nested `contracts/` tree):
+one framework compile, **16.5 s**, 1,835 statements, store of
+**687 nodes / 1,158 relationships** (643 KB single file). Q5 ranked
+211 entrypoints; Q2 found the value paths
+`refundETH() -> _transferETH() -> call.value` and
+`unwrapWETH9(...) -> _transferETH() -> call.value`. Framework projects
+(Foundry/Hardhat) compile once for the whole repo; loose `.sol` trees
+compile per file, skipping dependency/build directories and any file
+Slither cannot compile (warned on stderr, never silently).
+
 ## Honest limits
 
 - **One writer per store.** Relate is a single-process embedded engine: only one process may write a `.rl` file at a time. Concurrent writers are not supported — serve multi-client access over Bolt/HTTP/MCP instead.
